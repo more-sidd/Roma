@@ -1,5 +1,7 @@
 # Roma: SO-101 follower arm tools
 
+![Roma, the assembled SO-101 follower arm](docs/images/roma-arm.jpg)
+
 Small Python tools for bringing up a standalone **SO-101 follower arm** (the [TheRobotStudio SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100) design, six Feetech STS3215 servos): scan, number and calibrate the motors, drive them from a browser panel, and control the arm with a PlayStation controller, including Cartesian (IK) control.
 
 It is the groundwork before moving to [LeRobot](https://github.com/huggingface/lerobot) for recording data and training policies. The core needs only `pyserial`; there is no Feetech SDK.
