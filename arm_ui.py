@@ -714,6 +714,8 @@ def make_handler(arm):
         "cam_control": lambda b: cam.control(b["var"], b["val"]),
         "cam_reboot": lambda b: cam.reboot(),
         "cam_discover": lambda b: cam.discover(),
+        "cam_record_start": lambda b: cam.recorder.start(b.get("label", "")),
+        "cam_record_stop": lambda b: cam.recorder.stop(),
         "remote_enable": lambda b: remote.enable(),
         "remote_disable": lambda b: remote.disable(),
         "remote_mode": lambda b: remote.set_mode(b["id"], b["mode"]),

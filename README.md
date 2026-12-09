@@ -64,6 +64,7 @@ python arm_ui.py --cam usb://auto   # also show the wrist camera (USB cable)
 | `arm_ui.py` + `arm_ui.html` | Local web panel: per-joint torque, sliders, jog buttons, live load/temperature/voltage, calibration wizard, remote tab, virtual 3D arm (`#virtual`). |
 | `remote.py` | PS4 controller control (used by the panel). |
 | `camera.py` | Wrist camera client: reads the board over USB (or Wi-Fi), reconnects, and re-serves the frames to the panel. Also a simulated camera (`sim://camera`). |
+| `recorder.py` | Records the camera video and every joint's position, frame by frame, to `captures/`. |
 | `firmware/roma_cam/` | Arduino firmware for the XIAO ESP32S3 Sense camera board. See [firmware/README.md](firmware/README.md). |
 | `kinematics.py` | Forward kinematics and damped-least-squares IK from the SO-101 URDF geometry. |
 | `pad_check.py`, `dir_check.py` | Read-only helpers: check the controller's button mapping, and check each motor's direction against the kinematics. |
@@ -146,6 +147,7 @@ A Seeed XIAO ESP32S3 Sense sends JPEG frames down its USB-C cable, about 28 fps 
 - The panel holds the one connection to the board and re-serves it, so the Camera tab, the preview on the Remote tab and any other browser tab can all watch at once.
 - It reconnects by itself if the cable is unplugged or the board restarts.
 - The tab sets size, quality, brightness, flip and mirror on the board, restarts it, saves snapshots to `captures/`, and shows the board's fps and memory.
+- **Record** (Camera tab, and under the picture on the Remote tab) saves a folder `captures/rec_YYYYMMDD_HHMMSS/` with `video.avi` (the camera's JPEG frames as received, MJPEG; plays in VLC), `joints.csv` (one row per video frame: time, then each joint's position in steps and degrees, goal, load and torque) and `meta.json` (fps, frame size, joint map, the calibration in effect, camera settings). Row N of the CSV is frame N of the video. About 16 MB per minute at 640×480; long recordings continue in `video_002.avi` at 1 GB. Recording only reads the arm.
 - Close the Arduino Serial Monitor first: only one program can open the camera's port.
 - **Use simulated camera** (`sim://camera`) draws a fake scene that follows the simulated arm, for trying the UI without the board.
 

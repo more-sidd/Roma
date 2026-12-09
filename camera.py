@@ -79,6 +79,9 @@ class Camera:
         self._reply, self._reply_cv = None, threading.Condition()
         self.cv = threading.Condition()
         self._sim_cam = None
+        self._gen = self._run_gen = 0       # bumped by connect(); a reader stops when it changes
+        from recorder import Recorder
+        self.recorder = Recorder(self, arm, CAPTURES / "sim" if sim else CAPTURES)
         self._load()
         threading.Thread(target=self._loop, daemon=True).start()
         threading.Thread(target=self._status_loop, daemon=True).start()
@@ -120,12 +123,16 @@ class Camera:
             url = "http://" + url
         if not (url.startswith("http://") or url.startswith("usb://") or url.startswith(SIM_URL)):
             raise ValueError("the camera address should start with usb:// or http://")
+        if url != self.url:
+            self.recorder.stop()            # a recording belongs to one source
         self.url, self.want, self.error = url, True, None
+        self._gen += 1                      # the reader thread drops the old source
         self.phase = "connecting"
         self._save()
         return {"url": self.url}
 
     def disconnect(self):
+        self.recorder.stop()                # a recording ends with the stream
         self.want = False
         self.phase = "idle"
         self._save()
@@ -214,6 +221,7 @@ class Camera:
             if self.seq % 15 == 0:
                 self.width, self.height = jpeg_size(jpg)
             self.cv.notify_all()
+        self.recorder.on_frame(jpg, now)    # outside the lock: it writes to disk
 
     # ------------------------------------------------------------ the loop --
     def _loop(self):
@@ -226,6 +234,7 @@ class Camera:
                 continue
             try:
                 self.phase = "connecting"
+                self._run_gen = self._gen
                 if self.is_sim():
                     self._run_sim()
                 elif self.is_usb():
@@ -252,7 +261,7 @@ class Camera:
             if "multipart" not in ctype and "image" not in ctype:
                 raise OSError(f"that URL is not an MJPEG stream (Content-Type: {ctype or 'none'})")
             buf = b""
-            while self.want:
+            while self._alive():
                 chunk = resp.read(8192)
                 if not chunk:
                     raise OSError("the camera closed the stream")
@@ -295,7 +304,7 @@ class Camera:
             self._ser = ser
         try:
             buf, last_go, last_frame = b"", 0.0, time.time()
-            while self.want:
+            while self._alive():
                 now = time.time()
                 if now - last_go > 1.0:     # the board streams for 3 s after each "go"
                     self._usb_send("go")
@@ -372,9 +381,14 @@ class Camera:
     def _run_sim(self):
         if self._sim_cam is None:
             self._sim_cam = SimCamera(self.arm)
-        for jpg in self._sim_cam.frames(lambda: self.want):
+        for jpg in self._sim_cam.frames(self._alive):
             self._push(jpg)
-        raise OSError("simulated camera stopped")
+        if self._alive():
+            raise OSError("simulated camera stopped")
+
+    def _alive(self):
+        """The reader should keep going: still wanted, and connect() hasn't picked a new source."""
+        return self.want and self._gen == self._run_gen
 
     def _status_loop(self):
         """Poll the board's /status every 2 s, so the panel can show rssi, heap and so on."""
@@ -438,6 +452,7 @@ class Camera:
             "board": self.board, "framesizes": FRAMESIZES,
             "snapshot": self.last_snapshot,
             "discovering": self.discovering, "found": self.found,
+            "recording": self.recorder.state(),
             "default_url": DEFAULT_URL,
         }
 

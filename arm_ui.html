@@ -160,6 +160,11 @@
   .campill { position: absolute; top: 10px; left: 10px; font: 600 11px/1 ui-monospace, monospace; padding: 5px 8px; border-radius: 6px; background: rgba(0,0,0,.6); color: #fff; letter-spacing: .04em; }
   .campill.live { background: #b91c1c; }
   .campill.sim { background: #7c3aed; }
+  .recpill { position: absolute; top: 10px; right: 10px; font: 600 11px/1 ui-monospace, monospace; padding: 5px 8px; border-radius: 6px; background: #b91c1c; color: #fff; display: none; }
+  .recpill.on { display: block; animation: recblink 1s steps(2) infinite; }
+  @keyframes recblink { 50% { opacity: .55; } }
+  button.rec { border-color: #b91c1c; }
+  button.rec.on { background: #b91c1c; color: #fff; }
   .camside { display: grid; gap: 14px; min-width: 0; }
   .camside .input { width: 100%; margin-top: 4px; }
   .camctl { display: grid; grid-template-columns: 84px minmax(0, 1fr) 28px; gap: 8px 10px; align-items: center; font-size: 13px; }
@@ -235,6 +240,11 @@
           <img id="rmCamImg" alt="Wrist camera" hidden>
           <div class="camempty" id="rmCamEmpty">Waiting for the camera…</div>
           <span class="campill" id="rmCamPill">OFF</span>
+          <span class="recpill" id="rmRecPill">REC</span>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button class="rec" id="rmRec">● Record</button>
+          <span class="muted" id="rmRecInfo" style="font-size:12px"></span>
         </div>
       </div>
       <div class="card">
@@ -336,9 +346,11 @@
           <img id="camImg" alt="Wrist camera" hidden>
           <div class="camempty" id="camEmpty">No picture yet.</div>
           <span class="campill" id="camPill">OFF</span>
+          <span class="recpill" id="camRecPill">REC</span>
         </div>
         <div class="row" style="margin-top:10px">
           <button class="primary" id="camSnap">Save snapshot</button>
+          <button class="rec" id="camRec" title="Record the video and every joint's position, frame by frame, to captures/">● Record</button>
           <span class="muted" id="camSnapInfo" style="font-size:12px"></span>
           <span class="spacer"></span>
           <span class="camstats" id="camStats"></span>
@@ -1330,6 +1342,18 @@ function renderCamera(s) {
   $("camFind").disabled = c.discovering || c.sim;
   $("camFind").textContent = c.discovering ? "Searching…" : "Find camera";
   if (c.snapshot) $("camSnapInfo").textContent = "Last: " + c.snapshot.path.split(/[\/\\]/).pop();
+  const rec = c.recording || {}, mmss = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+  for (const [btn, pill, info] of [["camRec", "camRecPill", "camSnapInfo"], ["rmRec", "rmRecPill", "rmRecInfo"]]) {
+    $(btn).classList.toggle("on", !!rec.on);
+    $(btn).textContent = rec.on ? `■ Stop ${mmss(rec.seconds)}` : "● Record";
+    $(btn).disabled = !rec.on && !c.live;
+    $(pill).classList.toggle("on", !!rec.on);
+    $(pill).textContent = rec.on ? `REC ${mmss(rec.seconds)}` : "REC";
+    if (rec.on) $(info).textContent = `${rec.frames} frames · ${rec.mb} MB → ${rec.name}`;
+    else if (rec.error) $(info).textContent = rec.error;
+    else if (rec.last)
+      $(info).textContent = `Saved ${rec.last.name} (${rec.last.seconds} s, ${rec.last.frames} frames)`;
+  }
 
   let found = "";
   if (c.found && c.found.length) {
@@ -1369,6 +1393,13 @@ $("camConnect").addEventListener("click", () => api("cam_connect", { url: $("cam
 $("camUrl").addEventListener("keydown", e => { if (e.key === "Enter") api("cam_connect", { url: $("camUrl").value }); });
 $("camDisconnect").addEventListener("click", () => api("cam_disconnect"));
 $("camFind").addEventListener("click", () => { camAskedFind = true; api("cam_discover"); });
+async function camRecToggle() {
+  const on = state.camera && state.camera.recording && state.camera.recording.on;
+  const r = await api(on ? "cam_record_stop" : "cam_record_start");
+  if (r.ok && r.saved) toast("Saved " + r.saved, true);
+}
+$("camRec").addEventListener("click", camRecToggle);
+$("rmRec").addEventListener("click", camRecToggle);
 $("camSnap").addEventListener("click", async () => { const r = await api("cam_snapshot"); if (r.ok) toast("Saved " + r.saved, true); });
 $("camSize").addEventListener("change", e => api("cam_control", { var: "framesize", val: Number(e.target.value) }));
 $("camQ").addEventListener("input", e => $("camQv").textContent = e.target.value);
