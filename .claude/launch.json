@@ -2,6 +2,12 @@
   "version": "0.0.1",
   "configurations": [
     {
+      "name": "arm-ui-REAL-arm",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["arm_ui.py", "--http", "8101"],
+      "port": 8101
+    },
+    {
       "name": "arm-ui-SIMULATOR-not-real-arm",
       "runtimeExecutable": "python",
       "runtimeArgs": ["arm_ui.py", "--sim", "--http", "8102"],

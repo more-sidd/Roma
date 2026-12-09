@@ -33,8 +33,10 @@ from pathlib import Path
 
 from serial.tools import list_ports
 
+import gravity
 import kinematics as kin
 from so101_calibrate import HALF_TURN, lerobot_calib_dir
+from camera import Camera
 from remote import CART_PITCH_W, DIR, Remote
 from sts_bus import JOINTS, MAX_RES, Bus, BusError, decode, encode
 
@@ -44,6 +46,9 @@ CENTER = HALF_TURN          # 2047
 ACCEL = 40                  # x100 steps/s^2 -> gentle ramp
 SPEED_RANGE_DPS = (2.0, 120.0)
 MIN_SPAN = 100              # steps a joint must travel during range recording (~9 deg)
+GC_IDS = (5, 4, 3)           # shoulder_lift, elbow_flex, wrist_flex: the joints gravity loads
+GC_MAX = 114                # steps (~10 deg): largest gravity-compensation offset
+GC_SLEW = 6                 # steps per 50 ms tick the offset may change (about 10 deg/s)
 EDGE_TOL = 23               # steps (~2 deg) past the limit window that torque-on still accepts
 HTML = Path(__file__).with_name("arm_ui.html")
 REPO_CALIB = Path(__file__).with_name("calibration")
@@ -78,12 +83,17 @@ class Arm:
         self.speed_dps = 20.0
         self.motors = {i: {"id": i, "name": n, "online": False, "pos": None, "goal": None,
                            "speed": None, "load": None, "volt": None, "temp": None,
-                           "torque": False, "lo": 0, "hi": MAX_RES, "offset": None,
+                           "torque": False, "gc_o": 0, "spd_cmd": 20, "lo": 0, "hi": MAX_RES, "offset": None,
                            "design": URDF_DEG[n]} for i, n in JOINTS.items()}
         self.cal = {"phase": "idle", "robot_id": "my_follower", "ids": [], "joints": {}, "saved": None}
         self._cal_orig = {}
         self.last_poll, self.poll_hz, self.poll_error = 0.0, 0.0, None
+        self.gc = {"on": False, "gain": dict(gravity.DEFAULT_GAIN), "fitted": False,
+                   "samples": {5: [], 4: [], 3: []}, "tau": {}, "reason": None}
+        self._gc_load()
+        threading.Thread(target=self._gc_loop, daemon=True).start()
         self.remote = None  # set by main() once the Arm exists
+        self.camera = None  # likewise; the wrist camera never touches the bus
         threading.Thread(target=self._poll_loop, daemon=True).start()
 
     # ---------- polling ----------
@@ -161,10 +171,133 @@ class Arm:
             raise CmdError(f"{JOINTS[int(i)]} is being calibrated; finish or cancel it on the Calibration tab")
 
     def _send_goal(self, i, pos, dps=None):  # caller holds the lock
-        speed = max(1, round((dps or self.speed_dps) * STEPS_PER_DEG))
-        g = encode("Goal_Position", int(pos))
+        m = self.motors[i]
+        m["spd_cmd"] = max(1, round((dps or self.speed_dps) * STEPS_PER_DEG))
+        m["goal"] = int(pos)  # the goal everything else sees; the motor gets this + the gravity offset
+        self._write_goal(i)
+
+    def _write_goal(self, i):  # caller holds the lock
+        m = self.motors[i]
+        sent = m["goal"] + m["gc_o"]
+        lo, hi = self._window(m)
+        if lo is not None:
+            sent = max(lo, min(hi, sent))
+        g, speed = encode("Goal_Position", int(sent)), m["spd_cmd"]
         self.bus.write_raw(i, 42, [g & 0xFF, g >> 8 & 0xFF, 0, 0, speed & 0xFF, speed >> 8 & 0xFF])
-        self.motors[i]["goal"] = int(pos)
+
+    # ---------- gravity compensation ----------
+    def _gc_path(self):
+        return (REPO_CALIB / "sim" if self.sim else REPO_CALIB) / "gravity.json"
+
+    def _gc_load(self):
+        try:
+            d = json.loads(self._gc_path().read_text())
+            self.gc["gain"] = {int(k): float(v) for k, v in d["gain"].items()}
+            self.gc["fitted"] = True
+        except (OSError, ValueError, KeyError):
+            pass
+
+    def _gc_save(self):
+        p = self._gc_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"gain": self.gc["gain"], "note": "motor steps of sag per N*m, see gravity.py"}, indent=1))
+
+    def _gc_pose(self):
+        """Joint angles (rad) from the measured positions, or (None, reason) if the model can't be trusted."""
+        q = [0.0]  # pan is vertical: no gravity torque, so its angle doesn't matter
+        for i in (5, 4, 3, 2):
+            m = self.motors[i]
+            if not m["online"] or m["pos"] is None:
+                return None, f"{m['name']} is offline"
+            if i in (5, 4, 3) and m["lo"] == 0 and m["hi"] == MAX_RES:
+                return None, f"{m['name']} isn't calibrated, so its angle is unknown"
+            q.append(DIR[i] * (m["pos"] - CENTER) / STEPS_PER_DEG * math.pi / 180)
+        return q, None
+
+    def _gc_loop(self):
+        while True:
+            time.sleep(0.05)
+            try:
+                self._gc_tick()
+            except Exception as e:  # noqa: BLE001 - never let this thread die
+                self.gc["reason"] = f"{type(e).__name__}: {e}"
+
+    def _gc_tick(self):
+        gc = self.gc
+        q, reason = self._gc_pose()
+        gc["reason"] = reason
+        tau = gravity.torques(q) if q else None
+        gc["tau"] = {i: round(tau[6 - i], 3) for i in GC_IDS} if tau else {}
+        for i in GC_IDS:
+            m = self.motors[i]
+            want = 0
+            if gc["on"] and tau and m["online"] and m["torque"] and m["goal"] is not None and not self._calibrating(i):
+                want = round(-DIR[i] * gc["gain"][i] * tau[6 - i])
+                want = max(-GC_MAX, min(GC_MAX, want))
+            cur = m["gc_o"]
+            if want == cur:
+                continue
+            new = cur + max(-GC_SLEW, min(GC_SLEW, want - cur))
+            with self.lock:
+                if m["goal"] is None or not m["torque"]:
+                    m["gc_o"] = 0
+                    continue
+                try:
+                    m["gc_o"] = new
+                    self._write_goal(i)
+                except BusError:
+                    m["gc_o"] = cur
+
+    def gc_set(self, on):
+        if on:
+            q, reason = self._gc_pose()
+            if reason:
+                raise CmdError("gravity compensation needs a calibrated arm: " + reason)
+        self.gc["on"] = bool(on)  # off: the loop eases the offsets back to 0
+
+    def gc_sample(self):
+        """Record how far each held joint sags from its goal at this pose (one point for the fit)."""
+        q, reason = self._gc_pose()
+        if reason:
+            raise CmdError(reason)
+        tau, got = gravity.torques(q), []
+        for i in GC_IDS:
+            m = self.motors[i]
+            if not (m["torque"] and m["goal"] is not None and m["online"]):
+                continue
+            if abs(m["speed"] or 0) > 3:
+                raise CmdError(f"{m['name']} is still moving; wait until it settles")
+            t = tau[6 - i]
+            if abs(t) < 0.05:
+                continue  # almost no gravity torque here: useless for the fit
+            sag = DIR[i] * (m["pos"] - m["goal"] - m["gc_o"])  # sag with no compensation, in the torque's sign
+            self.gc["samples"][i].append((round(t, 4), sag))
+            got.append(m["name"])
+        if not got:
+            raise CmdError("nothing to sample: turn torque on for shoulder_lift / elbow_flex / wrist_flex and "
+                           "pose the arm so gravity loads them (e.g. forearm out horizontally)")
+        return {"sampled": got}
+
+    def gc_fit(self):
+        fitted = {}
+        for i, pts in self.gc["samples"].items():
+            k = gravity.fit_gain(pts)
+            if k is not None and k > 0:
+                self.gc["gain"][i] = round(k, 2)
+                fitted[self.motors[i]["name"]] = round(k, 2)
+        if not fitted:
+            raise CmdError("not enough samples yet: need at least 3 poses per joint with real gravity torque")
+        self.gc["fitted"] = True
+        self._gc_save()
+        return {"fitted": fitted}
+
+    def gc_clear(self):
+        self.gc["samples"] = {5: [], 4: [], 3: []}
+        self.gc["gain"], self.gc["fitted"] = dict(gravity.DEFAULT_GAIN), False
+        try:
+            self._gc_path().unlink()
+        except OSError:
+            pass
 
     # ---------- control commands ----------
     def torque(self, i, on):
@@ -188,11 +321,12 @@ class Arm:
                                        f"than {EDGE_TOL / STEPS_PER_DEG:.0f}°; torque-on would snap it to the edge. "
                                        "Move it back inside by hand, or calibrate it.")
                 self.bus.write(m["id"], "Acceleration", ACCEL)
+                m["gc_o"] = 0  # the loop ramps the gravity offset in, so nothing jumps
                 self._send_goal(m["id"], goal)
                 self.bus.write(m["id"], "Torque_Enable", 1)
             else:
                 self.bus.write(m["id"], "Torque_Enable", 0)
-                m["goal"] = None
+                m["goal"], m["gc_o"] = None, 0
             m["torque"] = on
 
     def goal(self, i, pos, dps=None):
@@ -226,7 +360,7 @@ class Arm:
             for i, m in self.motors.items():
                 try:
                     self.bus.write(i, "Torque_Enable", 0)
-                    m["torque"], m["goal"] = False, None
+                    m["torque"], m["goal"], m["gc_o"] = False, None, 0
                 except BusError as e:
                     errors.append(str(e))
         if errors and len(errors) == len(self.motors):
@@ -463,7 +597,12 @@ class Arm:
                 "steps_per_deg": STEPS_PER_DEG, "center": CENTER, "min_span": MIN_SPAN,
                 "motors": [self.motors[i] for i in sorted(self.motors)],
                 "cal": {**self.cal, "file": self._saved_file()},
-                "remote": self.remote.state()}
+                "gravity": {"on": self.gc["on"], "gain": self.gc["gain"], "fitted": self.gc["fitted"],
+                            "tau": self.gc["tau"], "reason": self.gc["reason"],
+                            "samples": {i: len(v) for i, v in self.gc["samples"].items()},
+                            "max_deg": GC_MAX / STEPS_PER_DEG},
+                "remote": self.remote.state(),
+                "camera": self.camera.state() if self.camera else None}
 
 
 # ---------------- simulated bus (no hardware) ----------------
@@ -474,7 +613,8 @@ class SimBus:
     REGS = {"Torque_Enable": "torque", "Acceleration": "acc", "Lock": "lock", "Operating_Mode": "mode",
             "Homing_Offset": "off", "Min_Position_Limit": "lo", "Max_Position_Limit": "hi"}
 
-    def __init__(self):
+    def __init__(self, gravity_sag=True):
+        self.gravity = gravity_sag
         start = {1: 2300, 2: 1900, 3: 2100, 4: 1700, 5: 2500, 6: 2047}
         # leftover offsets like the real arm's (2026-11-23), so present can fall outside 0..4095
         old_off = {1: 208, 2: -1737, 3: -485, 4: -1795, 5: -1625, 6: -1772}
@@ -489,10 +629,19 @@ class SimBus:
         now = time.time()
         dt, s["t"] = now - s["t"], now
         if s["torque"]:
-            err = s["goal_raw"] - s["raw"]
+            err = s["goal_raw"] + self._sag(sid) - s["raw"]
             move = max(1, s["speed"]) * dt
             s["raw"] += max(-move, min(move, err))
         return s
+
+    SIM_GAIN = 70.0  # the simulated motors' true sag, steps per N*m (the app starts out guessing 40)
+
+    def _sag(self, sid):
+        """Pretend gravity: a held loaded joint settles SIM_GAIN * tau steps off its goal, like a real P-controller."""
+        if sid not in (5, 4, 3) or not self.gravity:
+            return 0.0
+        q = [0.0] + [(self.m[i]["raw"] - self.m[i]["off"] - CENTER) / STEPS_PER_DEG * math.pi / 180 for i in (5, 4, 3, 2)]
+        return self.SIM_GAIN * gravity.torques(q)[6 - sid]
 
     def ping(self, sid, retries=2):
         return sid in self.m
@@ -513,7 +662,7 @@ class SimBus:
             if size == 2:
                 img[a + 1] = v >> 8 & 0xFF
         pos = encode("Present_Position", round(s["raw"]) - s["off"])
-        moving = s["torque"] and abs(s["goal_raw"] - s["raw"]) > 1
+        moving = s["torque"] and abs(s["goal_raw"] + self._sag(sid) - s["raw"]) > 1.5
         put(3, 777); put(5, sid, 1); put(9, s["lo"]); put(11, s["hi"]); put(16, 1000)
         put(21, 32, 1); put(22, 32, 1); put(26, 1, 1); put(27, 1, 1); put(30, 1, 1)
         put(31, encode("Homing_Offset", s["off"])); put(33, s["mode"], 1); put(40, s["torque"], 1)
@@ -557,8 +706,14 @@ class SimBus:
 
 # ---------------- HTTP ----------------
 def make_handler(arm):
-    remote = arm.remote
+    remote, cam = arm.remote, arm.camera
     commands = {
+        "cam_connect": lambda b: cam.connect(b.get("url")),
+        "cam_disconnect": lambda b: cam.disconnect(),
+        "cam_snapshot": lambda b: cam.snapshot(),
+        "cam_control": lambda b: cam.control(b["var"], b["val"]),
+        "cam_reboot": lambda b: cam.reboot(),
+        "cam_discover": lambda b: cam.discover(),
         "remote_enable": lambda b: remote.enable(),
         "remote_disable": lambda b: remote.disable(),
         "remote_mode": lambda b: remote.set_mode(b["id"], b["mode"]),
@@ -585,6 +740,10 @@ def make_handler(arm):
         "cal_close": lambda b: arm.cal_close(),
         "sim_sweep": lambda b: arm.sim_sweep(),
         "ik_solve": ik_solve,
+        "gc_set": lambda b: arm.gc_set(b["on"]),
+        "gc_sample": lambda b: arm.gc_sample(),
+        "gc_fit": lambda b: arm.gc_fit(),
+        "gc_clear": lambda b: arm.gc_clear(),
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -609,8 +768,37 @@ def make_handler(arm):
                 self._send(200, {**kin.model(), "dir": {JOINTS[i]: d for i, d in DIR.items()}})
             elif self.path == "/api/settings":  # read-only register dump of every motor
                 self._send(200, arm.read_settings())
+            elif self.path.startswith("/api/cam/frame.jpg"):
+                seq, jpg = cam.latest()
+                if jpg:
+                    self._send(200, jpg, "image/jpeg")
+                else:
+                    self._send(404, {"ok": False, "error": "no camera frame yet"})
+            elif self.path.startswith("/api/cam/stream"):
+                self._stream()
             else:
                 self._send(404, {"ok": False, "error": "not found"})
+
+        def _stream(self):
+            """Re-serve the camera as MJPEG. Each viewer gets its own copy of the one upstream."""
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=romaframe")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            seq = 0
+            try:
+                while True:
+                    seq, jpg = cam.wait(seq, timeout=2.0)
+                    if jpg is None:
+                        if not cam.want:
+                            break               # camera switched off: end this viewer's stream
+                        continue
+                    head = (b"--romaframe\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                            + str(len(jpg)).encode() + b"\r\n\r\n")
+                    self.wfile.write(head + jpg + b"\r\n")
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass                            # viewer closed the tab
 
         def do_POST(self):
             name = self.path.removeprefix("/api/")
@@ -639,6 +827,8 @@ def main():
     ap.add_argument("--port", help="serial port, default: auto-detect the adapter")
     ap.add_argument("--http", type=int, default=8101, help="web port (default 8101)")
     ap.add_argument("--sim", action="store_true", help="simulated arm, no hardware")
+    ap.add_argument("--cam", help="wrist camera: usb://auto (USB cable), or a Wi-Fi stream URL like http://192.168.1.50:81/stream "
+                                  "(saved for next time; default: the last one used)")
     args = ap.parse_args()
 
     if args.sim:
@@ -648,6 +838,9 @@ def main():
         bus, label = Bus(port), port
     arm = Arm(bus, label, sim=args.sim)
     arm.remote = Remote(arm, CmdError)
+    arm.camera = Camera(sim=args.sim, arm=arm)
+    if args.cam:
+        arm.camera.connect(args.cam)
     server = ThreadingHTTPServer(("127.0.0.1", args.http), make_handler(arm))
     print(f"SO-101 control UI on http://127.0.0.1:{args.http}  ({label}). Ctrl+C to stop.")
     try:

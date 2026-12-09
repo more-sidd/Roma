@@ -151,6 +151,26 @@
   .va-show label { display: inline-flex; gap: 4px; align-items: center; cursor: pointer; }
   .va-show button { padding: 3px 8px; font-size: 12px; }
   .va-tool { font: 12px ui-monospace, monospace; color: var(--muted); margin: 10px 0 0; font-variant-numeric: tabular-nums; }
+  /* camera tab */
+  .camwrap { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; align-items: start; }
+  .camframe { position: relative; aspect-ratio: 4 / 3; background: #0b0d10; border-radius: 10px; overflow: hidden; display: grid; place-items: center; }
+  .camframe img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .camframe img[hidden], .camempty[hidden] { display: none; }
+  .camempty { color: #9aa4b1; font-size: 13px; text-align: center; padding: 20px; max-width: 420px; }
+  .campill { position: absolute; top: 10px; left: 10px; font: 600 11px/1 ui-monospace, monospace; padding: 5px 8px; border-radius: 6px; background: rgba(0,0,0,.6); color: #fff; letter-spacing: .04em; }
+  .campill.live { background: #b91c1c; }
+  .campill.sim { background: #7c3aed; }
+  .camside { display: grid; gap: 14px; min-width: 0; }
+  .camside .input { width: 100%; margin-top: 4px; }
+  .camctl { display: grid; grid-template-columns: 84px minmax(0, 1fr) 28px; gap: 8px 10px; align-items: center; font-size: 13px; }
+  .camctl select, .camctl input[type=range] { width: 100%; }
+  .camstats { font: 12px ui-monospace, "Cascadia Mono", monospace; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .camfound button { margin: 6px 6px 0 0; }
+  table.kv { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.kv td { padding: 4px 0; border-bottom: 1px solid var(--line); }
+  table.kv td:last-child { text-align: right; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+  .rmcam { max-width: 520px; }
+  @media (max-width: 900px) { .camwrap { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 900px) { .va { grid-template-columns: minmax(0, 1fr); } .va-view canvas { height: 380px; } }
 
   @media (max-width: 560px) {
@@ -170,6 +190,7 @@
       <button data-tab="control" class="active">Control</button>
       <button data-tab="remote">Remote</button>
       <button data-tab="virtual">Virtual arm</button>
+      <button data-tab="camera">Camera</button>
       <button data-tab="cal">Calibration<span class="pip" id="calpip"></span></button>
     </nav>
     <span class="conn"><span class="dot" id="conndot"></span><span id="conntext">connecting…</span></span>
@@ -192,11 +213,30 @@
   <section class="panel" id="panel-control">
     <div class="notice warn" id="calrunning">A calibration is in progress, so motion is locked. Finish or cancel it on the <b>Calibration</b> tab.</div>
     <div class="notice warn" id="calnotice">Joints aren't calibrated yet, so each motor accepts its full 0–4095 range and the degree readings are relative to raw step 2047, not the real joint centre. Move slowly, in small steps, and keep a hand near <b>Torque off all</b>.</div>
+    <div class="notice" id="gcpanel" style="display:block;background:var(--card,#fff);border:1px solid var(--line,#ddd)">
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <label class="switch"><span id="gcLabel">Gravity compensation off</span><input type="checkbox" id="gcOn"><span class="knob"></span></label>
+        <span class="muted" id="gcStatus" style="font-size:12px"></span>
+        <span style="flex:1"></span>
+        <button id="gcSample" title="Record how far each held joint sags at the current pose">Sample pose</button>
+        <button id="gcFit" title="Fit each joint's sag-per-N·m from the sampled poses">Fit gains</button>
+        <button id="gcClear">Reset</button>
+      </div>
+      <div class="muted" style="font-size:12px;margin-top:6px" id="gcDetail"></div>
+    </div>
     <div class="grid" id="grid"></div>
   </section>
 
   <section class="panel" id="panel-remote" hidden>
     <div class="calwrap">
+      <div class="card rmcam" id="rmCamCard" hidden>
+        <h2>Wrist camera</h2>
+        <div class="camframe">
+          <img id="rmCamImg" alt="Wrist camera" hidden>
+          <div class="camempty" id="rmCamEmpty">Waiting for the camera…</div>
+          <span class="campill" id="rmCamPill">OFF</span>
+        </div>
+      </div>
       <div class="card">
         <h2>PlayStation controller</h2>
         <p id="rmStatus" class="muted" style="margin:0 0 6px"></p>
@@ -288,6 +328,56 @@
     </div>
   </section>
 
+  <section class="panel" id="panel-camera" hidden>
+    <div class="notice sim" id="camSimNote"><b>Simulated camera.</b> This picture is drawn by the panel from the simulated arm's joints, not taken by your board.</div>
+    <div class="camwrap">
+      <div class="card">
+        <div class="camframe">
+          <img id="camImg" alt="Wrist camera" hidden>
+          <div class="camempty" id="camEmpty">No picture yet.</div>
+          <span class="campill" id="camPill">OFF</span>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button class="primary" id="camSnap">Save snapshot</button>
+          <span class="muted" id="camSnapInfo" style="font-size:12px"></span>
+          <span class="spacer"></span>
+          <span class="camstats" id="camStats"></span>
+        </div>
+      </div>
+      <div class="camside">
+        <div class="card">
+          <h2>Connection</h2>
+          <label class="muted" for="camUrl" style="font-size:12px">Camera: <code>usb://auto</code> for the USB cable, or <code>http://IP:81/stream</code> for Wi-Fi</label>
+          <input class="input" id="camUrl" spellcheck="false" autocomplete="off" placeholder="usb://auto">
+          <div class="row" style="margin-top:10px">
+            <button class="primary" id="camConnect">Connect</button>
+            <button id="camDisconnect">Disconnect</button>
+            <span class="spacer"></span>
+            <button id="camFind">Find camera</button>
+          </div>
+          <p class="muted" id="camStatus" style="margin:10px 0 0;font-size:12px"></p>
+          <div class="camfound" id="camFound"></div>
+        </div>
+        <div class="card">
+          <h2>Picture</h2>
+          <div class="camctl">
+            <label for="camSize">Size</label><select class="input" id="camSize" style="width:100%;margin:0"></select><span></span>
+            <label for="camQ">Quality</label><input type="range" id="camQ" min="10" max="40" step="1"><span class="camstats" id="camQv"></span>
+            <label for="camBr">Brightness</label><input type="range" id="camBr" min="-2" max="2" step="1" value="0"><span class="camstats" id="camBrv">0</span>
+            <span>Orientation</span>
+            <div class="row" style="margin:0"><button id="camVflip">Flip vertical</button><button id="camHmirror">Mirror</button></div><span></span>
+          </div>
+          <p class="muted" style="margin:10px 0 0;font-size:12px">Lower quality number = sharper but bigger frames. Settings go straight to the board and last until it restarts; set them in <code>config.h</code> to keep them.</p>
+          <div class="row"><span class="spacer"></span><button id="camReboot">Restart camera</button></div>
+        </div>
+        <div class="card">
+          <h2>Board</h2>
+          <table class="kv" id="camBoard"><tr><td class="muted">Not connected</td><td></td></tr></table>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <section class="panel" id="panel-cal" hidden>
     <div class="calwrap">
       <div class="stepper" id="stepper">
@@ -338,6 +428,31 @@ async function api(cmd, body = {}) {
     if (!j.ok) toast(j.error);
     return j;
   } catch (e) { toast("Server not reachable: " + e.message); return { ok: false }; }
+}
+
+$("gcOn").addEventListener("change", async () => {
+  const on = $("gcOn").checked, r = await api("gc_set", { on });
+  if (!r.ok) $("gcOn").checked = !on;
+});
+$("gcSample").addEventListener("click", async () => { const r = await api("gc_sample"); if (r.ok) toast("Sampled " + r.sampled.join(", "), true); });
+$("gcFit").addEventListener("click", async () => {
+  const r = await api("gc_fit");
+  if (r.ok) toast("Fitted: " + Object.entries(r.fitted).map(([k, v]) => `${k} ${v} steps/N·m`).join(", "), true);
+});
+$("gcClear").addEventListener("click", () => api("gc_clear"));
+
+function renderGravity(s) {
+  const g = s.gravity;
+  $("gcpanel").style.display = g ? "block" : "none";
+  if (!g) return;
+  if (document.activeElement !== $("gcOn")) $("gcOn").checked = g.on;
+  $("gcLabel").textContent = g.on ? "Gravity compensation on" : "Gravity compensation off";
+  const names = { 5: "shoulder_lift", 4: "elbow_flex", 3: "wrist_flex" };
+  $("gcStatus").textContent = g.reason ? "Unavailable: " + g.reason : g.on ? "Shifting goals against gravity (max ±" + g.max_deg.toFixed(0) + "°)" : "Off: goals go to the motors unchanged";
+  $("gcDetail").textContent = [5, 4, 3].map(i => {
+    const m = s.motors[i - 1];
+    return `${names[i]}: τ ${g.tau[i] !== undefined ? g.tau[i].toFixed(2) : "—"} N·m, offset ${m.gc_o > 0 ? "+" : ""}${m.gc_o} steps, gain ${g.gain[i]}${g.fitted ? "" : " (guess)"}, ${g.samples[i]} samples`;
+  }).join("  ·  ");
 }
 
 function buildCard(m) {
@@ -414,6 +529,7 @@ function render(s) {
   $("calnotice").classList.toggle("show", !calActive && online.some(m => m.lo === 0 && m.hi === 4095));
   $("calpip").classList.toggle("show", calActive);
   renderCal(s);
+  renderGravity(s);
   if (document.activeElement !== $("speed")) { $("speed").value = s.speed_dps; $("speedval").textContent = Math.round(s.speed_dps) + " °/s"; }
 
   for (const m of s.motors) {
@@ -1149,25 +1265,142 @@ document.querySelectorAll(".va-views button").forEach(b => b.addEventListener("c
   window.addEventListener("resize", vaDraw);
 })();
 
-const TABS = { control: "", remote: "#remote", virtual: "#virtual", cal: "#calibration" };
+// ---------------- camera tab ----------------
+// One <img> per place the picture shows. Each points at the panel's own re-served
+// stream (/api/cam/stream), never at the board, because the board allows one viewer.
+// An <img> only holds a stream while its tab is visible, so hidden tabs cost nothing.
+let camKey = 0, camWasWant = false, camBuilt = false, camAskedFind = false;
+function camSetImg(img, on) {
+  const want = on ? "/api/cam/stream?k=" + camKey : "";
+  if ((img.dataset.src || "") === want) return;
+  img.dataset.src = want;
+  if (want) img.src = want; else { img.removeAttribute("src"); img.hidden = true; }
+}
+function camWire(img) {
+  img.addEventListener("load", () => { img.hidden = false; });
+  img.addEventListener("error", () => {     // the re-served stream ended: retry shortly
+    img.hidden = true; img.dataset.src = "";
+    setTimeout(() => { if (state && state.camera) renderCamera(state); }, 1000);
+  });
+}
+camWire($("camImg")); camWire($("rmCamImg"));
+
+const CAM_PHASE = { idle: "OFF", connecting: "CONNECTING", error: "NO SIGNAL", stale: "FROZEN" };
+function renderCamera(s) {
+  const c = s.camera; if (!c) return;
+  if (c.want && !camWasWant) camKey++;      // a fresh connection gets a fresh stream URL
+  camWasWant = c.want;
+  if (!camBuilt) {
+    $("camSize").innerHTML = Object.entries(c.framesizes).map(([v, n]) => `<option value="${v}">${n}</option>`).join("");
+    if (!$("camUrl").value) $("camUrl").value = c.url || c.default_url;
+    if (!document.getElementById("camUseSim")) {
+      const b = document.createElement("button"); b.id = "camUseSim"; b.textContent = "Use simulated camera";
+      b.onclick = () => { $("camUrl").value = c.sim_url; api("cam_connect", { url: c.sim_url }); };
+      $("camFind").before(b);
+    }
+    camBuilt = true;
+  }
+  $("camSimNote").classList.toggle("show", c.sim);
+  camSetImg($("camImg"), c.want && !$("panel-camera").hidden);
+  camSetImg($("rmCamImg"), c.want && !$("panel-remote").hidden);
+  $("rmCamCard").hidden = !c.want;
+
+  const pill = c.live ? (c.sim ? "SIM" : "LIVE") : (CAM_PHASE[c.phase] || String(c.phase).toUpperCase());
+  for (const id of ["camPill", "rmCamPill"]) {
+    $(id).textContent = pill;
+    $(id).className = "campill" + (c.live ? (c.sim ? " sim" : " live") : "");
+  }
+  const empty = !c.want ? "Camera is off. Enter the camera's address (usb://auto) and press Connect."
+    : c.phase === "error" ? "Can't reach the camera: " + (c.error || "unknown error") + ". Retrying…"
+    : c.phase === "stale" ? "The picture stopped " + (c.age || 0).toFixed(1) + " s ago. Waiting for frames…"
+    : "Connecting to " + c.url + "…";
+  $("camEmpty").textContent = empty; $("rmCamEmpty").textContent = empty;
+  $("camEmpty").hidden = !$("camImg").hidden; $("rmCamEmpty").hidden = !$("rmCamImg").hidden;
+
+  $("camStats").textContent = c.live
+    ? `${c.width || "?"}×${c.height || "?"} · ${c.fps.toFixed(1)} fps · ${c.frames} frames · ${c.mb_in} MB`
+    : (c.frames ? `${c.frames} frames · ${c.mb_in} MB` : "");
+  $("camStatus").innerHTML = !c.want ? "Off."
+    : c.live ? `Receiving from <code>${c.url}</code>.`
+    : c.phase === "error" ? `<span class="bad-txt">${c.error || "Can't connect"}</span>`
+    : `Connecting to <code>${c.url}</code>…`;
+  $("camConnect").disabled = c.want && c.live;
+  $("camDisconnect").disabled = !c.want;
+  $("camSnap").disabled = !c.live;
+  $("camFind").disabled = c.discovering || c.sim;
+  $("camFind").textContent = c.discovering ? "Searching…" : "Find camera";
+  if (c.snapshot) $("camSnapInfo").textContent = "Last: " + c.snapshot.path.split(/[\/\\]/).pop();
+
+  let found = "";
+  if (c.found && c.found.length) {
+    found = c.found.map(f => f.error ? `<p class="bad-txt">${f.error}</p>`
+      : `<button data-camurl="${f.url}">Use ${f.name || "camera"} at ${f.ip}</button>`).join("");
+  } else if (camAskedFind && !c.discovering) {
+    found = '<p class="muted" style="font-size:12px;margin:8px 0 0">No camera found. Over USB: is the cable in and the Serial Monitor closed? Over Wi-Fi: is the board on the same 2.4 GHz network?</p>';
+  }
+  if ($("camFound").dataset.html !== found) {
+    $("camFound").dataset.html = found; $("camFound").innerHTML = found;
+    document.querySelectorAll("[data-camurl]").forEach(b => b.onclick = () => {
+      $("camUrl").value = b.dataset.camurl; api("cam_connect", { url: b.dataset.camurl });
+    });
+  }
+
+  const b = c.board, boardOn = !!(b && c.want && !c.sim);
+  ["camSize", "camQ", "camBr", "camVflip", "camHmirror", "camReboot"].forEach(id => $(id).disabled = !boardOn);
+  if (boardOn) {
+    if (document.activeElement !== $("camSize")) $("camSize").value = String(b.framesize);
+    if (document.activeElement !== $("camQ")) { $("camQ").value = b.quality; $("camQv").textContent = b.quality; }
+    $("camVflip").classList.toggle("primary", !!b.vflip);
+    $("camHmirror").classList.toggle("primary", !!b.hmirror);
+    const sig = b.rssi >= -60 ? "strong" : b.rssi >= -72 ? "ok" : "weak";
+    const link = c.usb ? [["Connection", `USB cable (${c.port || "?"})`]]
+      : [["Address", b.ip], ["Wi-Fi signal", `${b.rssi} dBm (${sig})`]];
+    $("camBoard").innerHTML = [
+      ["Board", b.board], ...link,
+      ["Board fps", Number(b.fps).toFixed(1)], ["Uptime", Math.floor(b.uptime_s / 60) + " min"],
+      ["Free heap / PSRAM", `${Math.round(b.heap / 1024)} / ${Math.round(b.psram / 1024)} KB`],
+      ["Camera sensor", b.camera_ok ? "OK" : "FAILED"],
+    ].map(([k, v]) => `<tr><td class="muted">${k}</td><td>${v}</td></tr>`).join("");
+  } else {
+    $("camBoard").innerHTML = `<tr><td class="muted">${c.sim ? "Simulated camera: no board" : c.want ? "Waiting for the board's status…" : "Not connected"}</td><td></td></tr>`;
+  }
+}
+$("camConnect").addEventListener("click", () => api("cam_connect", { url: $("camUrl").value }));
+$("camUrl").addEventListener("keydown", e => { if (e.key === "Enter") api("cam_connect", { url: $("camUrl").value }); });
+$("camDisconnect").addEventListener("click", () => api("cam_disconnect"));
+$("camFind").addEventListener("click", () => { camAskedFind = true; api("cam_discover"); });
+$("camSnap").addEventListener("click", async () => { const r = await api("cam_snapshot"); if (r.ok) toast("Saved " + r.saved, true); });
+$("camSize").addEventListener("change", e => api("cam_control", { var: "framesize", val: Number(e.target.value) }));
+$("camQ").addEventListener("input", e => $("camQv").textContent = e.target.value);
+$("camQ").addEventListener("change", e => api("cam_control", { var: "quality", val: Number(e.target.value) }));
+$("camBr").addEventListener("input", e => $("camBrv").textContent = e.target.value);
+$("camBr").addEventListener("change", e => api("cam_control", { var: "brightness", val: Number(e.target.value) }));
+$("camVflip").addEventListener("click", () => api("cam_control", { var: "vflip", val: state.camera.board && state.camera.board.vflip ? 0 : 1 }));
+$("camHmirror").addEventListener("click", () => api("cam_control", { var: "hmirror", val: state.camera.board && state.camera.board.hmirror ? 0 : 1 }));
+$("camReboot").addEventListener("click", () => { if (confirm("Restart the camera board? The picture drops for about 10 seconds.")) api("cam_reboot"); });
+
+const TABS = { control: "", remote: "#remote", virtual: "#virtual", camera: "#camera", cal: "#calibration" };
 function setTab(t) {
   document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === t));
   $("panel-control").hidden = t !== "control";
   $("panel-remote").hidden = t !== "remote";
   $("panel-virtual").hidden = t !== "virtual";
+  $("panel-camera").hidden = t !== "camera";
   $("panel-cal").hidden = t !== "cal";
   document.body.classList.toggle("on-cal", t === "cal");
   history.replaceState(null, "", TABS[t] || "#");
   if (t === "virtual" && state) vaRender(state);
+  if (state && state.camera) renderCamera(state);
 }
 document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => setTab(b.dataset.tab)));
-setTab(location.hash === "#calibration" ? "cal" : location.hash === "#remote" ? "remote" : location.hash === "#virtual" ? "virtual" : "control");
+setTab(location.hash === "#calibration" ? "cal" : location.hash === "#remote" ? "remote" : location.hash === "#virtual" ? "virtual" : location.hash === "#camera" ? "camera" : "control");
 
 async function poll() {
   try {
     const r = await fetch("/api/state", { cache: "no-store" });
     state = await r.json(); render(state);
     if (state.remote) renderRemote(state);
+    if (state.camera) renderCamera(state);
     if (!$("panel-virtual").hidden) vaRender(state);
   } catch (e) {
     $("conndot").className = "dot off"; $("conntext").textContent = "server not running";

@@ -46,6 +46,7 @@ The scripts auto-detect the adapter by its USB vendor ID, so you normally don't 
 python scan_servos.py        # read-only: lists every servo, voltage, temperature, load. Run this first.
 python arm_ui.py             # web control panel at http://127.0.0.1:8101
 python arm_ui.py --sim       # same UI with a simulated arm, no hardware (port 8101)
+python arm_ui.py --cam usb://auto   # also show the wrist camera (USB cable)
 ```
 
 ## What's in here
@@ -60,6 +61,8 @@ python arm_ui.py --sim       # same UI with a simulated arm, no hardware (port 8
 | `test_servos.py` | Nudges each servo and back, one at a time, and reports OK / STALLED / FAIL from the measured position. |
 | `arm_ui.py` + `arm_ui.html` | Local web panel: per-joint torque, sliders, jog buttons, live load/temperature/voltage, calibration wizard, remote tab, virtual 3D arm (`#virtual`). |
 | `remote.py` | PS4 controller control (used by the panel). |
+| `camera.py` | Wrist camera client: reads the board over USB (or Wi-Fi), reconnects, and re-serves the frames to the panel. Also a simulated camera (`sim://camera`). |
+| `firmware/roma_cam/` | Arduino firmware for the XIAO ESP32S3 Sense camera board. See [firmware/README.md](firmware/README.md). |
 | `kinematics.py` | Forward kinematics and damped-least-squares IK from the SO-101 URDF geometry. |
 | `pad_check.py`, `dir_check.py` | Read-only helpers: check the controller's button mapping, and check each motor's direction against the kinematics. |
 | `so101_diagnose.py` | Optional stall diagnostic (needs `feetech-servo-sdk`, which comes with LeRobot). |
@@ -74,6 +77,7 @@ python arm_ui.py --sim       # same UI with a simulated arm, no hardware (port 8
 - **Calibration:** the same procedure as LeRobot, for all joints or one at a time: torque off, set the middle pose, move each joint through its range, save. The ranges go to the motors' limit registers and a JSON file (LeRobot format) goes to the LeRobot cache and `calibration/`.
 - **Remote:** controller mode, below.
 - **Virtual arm:** a live 3D view of the arm and of what the IK is asking for, below.
+- **Camera:** the wrist camera's live picture, below.
 
 Safety rules enforced server-side: torque-on is refused above 8.4 V or if a joint is outside its limit window; torque-on first sets the goal to the current position so nothing jumps; goals are clamped into the limit window; all motion is blocked while a calibration runs. The `--sim` mode shows a purple banner so you can't mistake it for the real arm.
 
@@ -132,6 +136,16 @@ Open the **Remote** tab, set each joint to **Active** (the stick drives it), **H
 - A joint at 55 °C stops being driven and one at 65 °C goes limp.
 - **Calibrate the controller first:** the button and axis numbers differ between Windows and Linux (and the D-pad may be a hat). On the Remote tab, press *Calibrate controller* (remote mode must be off) and follow the prompts; the mapping is saved to `calibration/pad.json`. Without it, the built-in Linux DualShock 4 defaults are used.
 - Joint directions (`SIGN` and `DIR` in `remote.py`) were checked by hand for Cartesian control; gripper and roll directions still need checking on the arm. Run `pad_check.py` and `dir_check.py` if you change controller or arm.
+
+## Wrist camera
+
+A Seeed XIAO ESP32S3 Sense sends JPEG frames down its USB-C cable, about 28 fps at 640×480. Flash it with [firmware/roma_cam](firmware/README.md), then put `usb://auto` on the **Camera** tab (or pass `--cam usb://auto`). Wi-Fi streaming is optional (2.4 GHz networks only); see the firmware README.
+
+- The panel holds the one connection to the board and re-serves it, so the Camera tab, the preview on the Remote tab and any other browser tab can all watch at once.
+- It reconnects by itself if the cable is unplugged or the board restarts.
+- The tab sets size, quality, brightness, flip and mirror on the board, restarts it, saves snapshots to `captures/`, and shows the board's fps and memory.
+- Close the Arduino Serial Monitor first: only one program can open the camera's port.
+- **Use simulated camera** (`sim://camera`) draws a fake scene that follows the simulated arm, for trying the UI without the board.
 
 ## Tests
 

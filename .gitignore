@@ -10,3 +10,8 @@ so101_diag.csv
 
 # vendor datasheets: keep locally, don't redistribute
 *.pdf
+
+# wrist camera: Wi-Fi credentials, saved URL, snapshots
+firmware/roma_cam/config.h
+calibration/camera.json
+captures/
